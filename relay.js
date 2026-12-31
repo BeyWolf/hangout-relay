@@ -12,9 +12,11 @@ const MOST_JSON = 60000;       // one question or answer of the Roblox game
 const MOST_BODY = 300000;      // one request
 const MOST_LISTED = 40, MOST_HOSTS = 200;
 const LISTED = 20000;          // a room stays in the public list this long after the host last said so
+const HOLD = 800;              // a question with nothing to answer waits here this long for something to come (31 Dec 2026: less lag)
 const HOST_GONE = 20000, GUEST_GONE = 12000, WEB_GONE = 15000, GRACE = 3000;
 
-// env.now() = milliseconds, env.rnd(n) = a whole number from 0 to n - 1 that nobody can guess
+// env.now() = milliseconds, env.rnd(n) = a whole number from 0 to n - 1 that nobody can guess,
+// env.later(ms, f) = do f in ms milliseconds (without it nothing is held back: every question is answered at once)
 function makeRelay(env) {
 	const rooms = new Map();
 	const buckets = new Map();
@@ -64,6 +66,28 @@ function makeRelay(env) {
 		return queue.length ? queue.splice(0, queue.length).join("\n") + "\n" : "";
 	}
 
+	// LESS LAG: a host or a guest who writes H after their key always has one question waiting here. As soon as there is something for them it goes out as the
+	// answer, instead of lying here until they ask again. Their next question sends the one before back (empty), so nobody holds
+	// more than one, and what THEY say never waits.
+	// (The H in the first line of the answer tells them that this works here.)
+	function hold(who, done, answer) {
+		release(who);
+		const h = { done: done, answer: answer };
+		who.held = h;
+		env.later(HOLD, function () { if (who.held === h) release(who); });
+	}
+
+	function release(who) {
+		const h = who.held;
+		who.held = null;
+		if (h) h.done(h.answer());
+	}
+
+	// Something came for this one.
+	function wake(who, some) {
+		if (some && who.held) release(who);
+	}
+
 	const PACKET = /^g(\d{1,5}) ([A-Za-z0-9+\/]+={0,2})$/;
 	const ANSWER = /^w(\d{1,5}) (\{.*\})$/;
 	const whole = (v, low, high) => typeof v === "number" && isFinite(v) ? Math.min(high, Math.max(low, Math.round(v))) : low;
@@ -89,6 +113,15 @@ function makeRelay(env) {
 			} else if (l.length <= MOST_JSON && (m = ANSWER.exec(l))) {
 				for (const w of r.webs.values()) {
 					if (w.n === Number(m[1])) {
+						w.count += 1;
+						w.newest = m[2];
+						// (Everything asked before that question is answered with it: those go back empty, n = 0 is never newer.)
+						const upTo = w.given.length ? w.given.shift() : 0;
+						if (w.waits.length) {
+							w.waits.shift().back(numbered(w));
+							while (w.waits.length && w.waits[0].at <= upTo) w.waits.shift().back(SAME);
+							continue;
+						}
 						// Only the newest is worth something, but a drawing comes seldom: that one stays.
 						w.answers = w.answers.filter(a => a.indexOf('"art":"') >= 0).slice(-2);
 						w.answers.push(m[2]);
@@ -96,6 +129,13 @@ function makeRelay(env) {
 				}
 			}
 		}
+	}
+
+	const SAME = '{"n":0,"ok":true,"same":true,"players":[]}';
+
+	// An answer for a Roblox server that has more than one question on the way: "n" says which one is newer.
+	function numbered(w) {
+		return w.newest ? '{"n":' + w.count + "," + w.newest.slice(1) : '{"ok":true,"waiting":true,"players":[]}';
 	}
 
 	function guestLines(r, n, lines) {
@@ -124,10 +164,11 @@ function makeRelay(env) {
 	}
 
 	// The two mods: lines of text. The first line is what they want, the others are messages.
-	function text(body, ip) {
+	// (With "done" the answer may come later: then this gives nothing back and calls done(text) once.)
+	function text(body, ip, done) {
 		const lines = body.split("\n");
 		const w = lines[0].split(" ");
-		const what = w[0], now = env.now();
+		const what = w[0], now = env.now(), canWait = w[4] === "H" && done && env.later;
 		if (w[1] !== "1") return "NO VERSION\n";
 		if (what === "OPEN") {
 			if (!may("open " + ip, 10, 0.1)) return "NO SLOW\n";
@@ -156,32 +197,60 @@ function makeRelay(env) {
 			if (what === "BYE") {
 				// The guests still get the last messages.
 				r.closing = now + GRACE;
+				release(r);
+				for (const g of r.guests.values()) release(g);
 				return "OK 0\n";
 			}
-			let out = "OK " + (r.guests.size + r.webs.size) + "\n" + take(r.queue);
-			for (const q of r.webs.values()) {
-				for (const a of q.asks) out += "w" + q.n + " " + a + "\n";
-				q.asks = [];
+			for (const g of r.guests.values()) wake(g, g.queue.length);
+			const news = function () {
+				let out = "OK " + (r.guests.size + r.webs.size) + (canWait ? " H\n" : "\n") + take(r.queue);
+				for (const q of r.webs.values()) {
+					for (const a of q.asks) {
+						out += "w" + q.n + " " + a.text + "\n";
+						q.given.push(a.at);
+						if (q.given.length > 6) q.given.shift();
+					}
+					q.asks = [];
+				}
+				return out;
+			};
+			let some = r.queue.length > 0;
+			for (const q of r.webs.values()) some = some || q.asks.length > 0;
+			if (some || !canWait) {
+				release(r);
+				return news();
 			}
-			return out;
+			hold(r, done, news);
+			return undefined;
 		}
 		for (const [n, g] of r.guests) {
 			if (g.token !== w[3]) continue;
 			g.seen = now;
 			guestLines(r, n, lines);
+			wake(r, r.queue.length);
 			if (what === "BYE") {
+				release(g);
 				r.guests.delete(n);
 				return "OK 0\n";
 			}
-			const out = take(g.queue);
-			return (r.closing && out === "") ? "NO ROOM\n" : "OK 1\n" + out;
+			const news = function () {
+				const out = take(g.queue);
+				return (r.closing && out === "") ? "NO ROOM\n" : (canWait ? "OK 1 H\n" : "OK 1\n") + out;
+			};
+			if (g.queue.length || r.closing || !canWait) {
+				release(g);
+				return news();
+			}
+			hold(g, done, news);
+			return undefined;
 		}
 		return "NO ROOM\n";
 	}
 
 	// Our Roblox game: a question as JSON (section 7) with the room code in it. The answer is the newest one of the room: that is
-	// the one to the question before, so nobody has to wait here.
-	function web(body, ip) {
+	// the one to the question before, so nobody has to wait here. With "wait" in the question it stays here instead until the host has
+	// answered it (at most HOLD), and the answer has a number "n": several may be on the way at once, the highest one is the newest.
+	function web(body, ip, done) {
 		const no = (status, error) => [status, JSON.stringify({ ok: false, error: error })];
 		let m = null;
 		try { m = JSON.parse(body); } catch (e) { m = null; }
@@ -193,16 +262,32 @@ function makeRelay(env) {
 		if (!w) {
 			if (r.webs.size >= MOST_WEBS || r.last > 60000) return no(503, "too many servers in that room");
 			r.last += 1;
-			w = { n: r.last, seen: 0, asks: [], answers: [] };
+			w = { n: r.last, seen: 0, asks: [], answers: [], waits: [], given: [], asked: 0, count: 0, newest: "" };
 			r.webs.set(m.server, w);
 		}
 		w.seen = env.now();
+		const wait = m.wait === 1 && done && env.later;
 		delete m.room;
+		delete m.wait;
 		// (Only plain letters: the old games read it byte by byte.)
 		const ask = JSON.stringify(m).replace(/[\u007f-\uffff]/g, c => "\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4));
 		if (ask.length > MOST_JSON) return no(413, "too big");
-		w.asks = w.asks.filter(a => a.indexOf('"art":"') >= 0).slice(-2);
-		w.asks.push(ask);
+		w.asked += 1;
+		w.asks = w.asks.filter(a => a.text.indexOf('"art":"') >= 0).slice(-2);
+		w.asks.push({ text: ask, at: w.asked });
+		if (wait) {
+			// (Never more than three: the oldest gets the newest that is there.)
+			while (w.waits.length > 2) w.waits.shift().back(numbered(w));
+			const me = { at: w.asked, back: t => done([200, t]) };
+			w.waits.push(me);
+			env.later(HOLD, function () {
+				const i = w.waits.indexOf(me);
+				if (i >= 0) w.waits.splice(i, 1)[0].back(numbered(w));
+			});
+			wake(r, 1);
+			return undefined;
+		}
+		wake(r, 1);
 		return [200, w.answers.length ? w.answers.shift() : '{"ok":true,"waiting":true,"players":[]}'];
 	}
 
@@ -236,15 +321,17 @@ function makeRelay(env) {
 		}
 		return "NO ROOM\n";
 	}
-	// Gives [status, kind, text].
-	function handle(method, path, body, ip) {
+	const plain = t => t === undefined ? undefined : [200, "text/plain", t];
+	const json = a => a === undefined ? undefined : [a[0], "application/json", a[1]];
+
+	// Gives [status, kind, text]. With "done": gives nothing if the answer comes later, then done([status, kind, text]) is called once.
+	function handle(method, path, body, ip, done) {
 		if (!may("all " + ip, 200, 80)) return [429, "text/plain", "NO SLOW\n"];
 		if (method === "GET" && path === "/") return [200, "text/plain", "Hangout relay: " + rooms.size + (rooms.size === 1 ? " room" : " rooms")];
-		if (method === "POST" && path === "/ut1") return [200, "text/plain", text(body, ip)];
+		if (method === "POST" && path === "/ut1") return plain(text(body, ip, done && (t => done(plain(t)))));
 		if (method === "POST" && path === "/tn1") return [200, "text/plain", meet(body, ip)];
 		if (method === "POST" && path === "/ct1") {
-			const a = web(body, ip);
-			return [a[0], "application/json", a[1]];
+			return json(web(body, ip, done && (a => done(json(a)))));
 		}
 		if (method === "POST" && path === "/ct1/rooms") {
 			const a = open(body, ip);
@@ -260,7 +347,7 @@ function makeRelay(env) {
 
 const http = require("http");
 const crypto = require("crypto");
-const relay = makeRelay({ now: () => Date.now(), rnd: n => crypto.randomInt(n) });
+const relay = makeRelay({ now: () => Date.now(), rnd: n => crypto.randomInt(n), later: (ms, f) => setTimeout(f, ms) });
 
 // Who is asking? Only to stop somebody who asks far too often. Behind a hosting service the last address in the list is the one
 // the service saw itself (the others could be made up).
@@ -293,11 +380,14 @@ const server = http.createServer(function (req, res) {
 		if (size > MOST_BODY) return;
 		let a;
 		try {
-			a = relay.handle(req.method, req.url.split("?")[0], Buffer.concat(parts).toString("utf8"), asker(req));
+			// (Who has gone meanwhile gets nothing.)
+			a = relay.handle(req.method, req.url.split("?")[0], Buffer.concat(parts).toString("utf8"), asker(req), function (b) {
+				if (!res.destroyed && !res.writableEnded) answer(b[0], b[1], b[2]);
+			});
 		} catch (e) {
 			a = [500, "text/plain", "NO ERROR\n"];
 		}
-		answer(a[0], a[1], a[2]);
+		if (a) answer(a[0], a[1], a[2]);
 	});
 });
 server.keepAliveTimeout = 65000;
